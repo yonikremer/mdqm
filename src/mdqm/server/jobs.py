@@ -47,6 +47,7 @@ from mdqm.results.summary import ResultSummary
 from mdqm.store.jobs import JobState, QueryJob, QueryJobStore
 
 __all__ = [
+    "DEFAULT_MAX_FINISHED",
     "DEFAULT_MAX_JOBS",
     "DEFAULT_PROGRESS_INTERVAL_S",
     "CancelCheck",
@@ -68,6 +69,11 @@ DEFAULT_MAX_JOBS: Final[int] = 8
 #: How often measured progress is written to the row. Between writes the live numbers are still
 #: served from memory, so a poll is never stale and the metadata DB is never hammered.
 DEFAULT_PROGRESS_INTERVAL_S: Final[float] = 0.5
+
+#: Finished jobs whose outcome (summary + sample) stays in this process, oldest evicted first. An
+#: older poll falls back to the row's durable ``result_handle``, exactly like after a restart;
+#: without a cap every answer a job ever produced would be held for the life of the process.
+DEFAULT_MAX_FINISHED: Final[int] = 256
 
 #: ``(rows drained so far, bytes so far)`` -- what the governor measured, after every batch.
 ProgressSink = Callable[[int, int], None]
@@ -190,6 +196,8 @@ class JobRegistry:
         max_jobs: how many jobs may run at once in this process.
         progress_interval_s: how often measured progress is written to the row; 0 writes every
             batch (tests and very small results).
+        max_finished: how many finished outcomes this process keeps in memory; the oldest
+            finished entries are evicted first and their polls fall back to the row's handle.
     """
 
     def __init__(
@@ -199,15 +207,19 @@ class JobRegistry:
         clock: Clock | None = None,
         max_jobs: int = DEFAULT_MAX_JOBS,
         progress_interval_s: float = DEFAULT_PROGRESS_INTERVAL_S,
+        max_finished: int = DEFAULT_MAX_FINISHED,
     ) -> None:
         if max_jobs < 1:
             raise ValueError(f"max_jobs must be at least 1, got {max_jobs}")
         if progress_interval_s < 0:
             raise ValueError(f"progress_interval_s must not be negative, got {progress_interval_s}")
+        if max_finished < 1:
+            raise ValueError(f"max_finished must be at least 1, got {max_finished}")
         self._store = store
         self._clock: Clock = clock if clock is not None else SystemClock()
         self._max_jobs = max_jobs
         self._interval = progress_interval_s
+        self._max_finished = max_finished
         self._lock = threading.Lock()
         self._entries: dict[str, _Entry] = {}
 
@@ -316,6 +328,7 @@ class JobRegistry:
         with self._lock:
             entry.outcome = outcome
             entry.live.phase = "finished"
+            self._evict_finished_locked()
         logger.info(
             "asynchronous query job finished",
             extra={"query_id": entry.job.query_id, "state": state.value},
@@ -353,6 +366,17 @@ class JobRegistry:
                 )
 
         return sink
+
+    def _evict_finished_locked(self) -> None:
+        """Drop the oldest finished entries over the cap. Caller holds the lock.
+
+        Insertion order is start order, so the head of the dict is the oldest. An evicted job's
+        poll still answers from its row (state, handle, counters); only the in-memory summary and
+        sample are gone, which is exactly the documented restart behaviour.
+        """
+        finished = [key for key, each in self._entries.items() if each.outcome is not None]
+        for key in finished[: max(0, len(finished) - self._max_finished)]:
+            del self._entries[key]
 
     def _write_progress(self, entry: _Entry) -> None:
         """One small UPDATE with the live counters, ignoring a failure to write it."""

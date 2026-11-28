@@ -141,3 +141,41 @@ def test_a_slot_wait_timeout_before_the_source_also_releases_the_trial() -> None
     # The slot is free again and the source is healthy: the trial must be re-grantable.
     outcome = governor.execute(source="fake", user="alice", fragment=_fragment(), limits=_limits())
     assert outcome.report.rows == 1
+
+
+def test_finished_job_outcomes_do_not_accumulate_for_ever(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    """The registry keeps a bounded number of finished outcomes; older ones fall back to the row.
+
+    The bug: ``JobRegistry._entries`` never dropped a finished job, so every summary and sample a
+    job ever produced stayed in memory for the life of the server process.
+    """
+    from mdqm.server.jobs import JobOutcome, JobRegistry
+    from mdqm.store.db import Store as _Store
+    from mdqm.store.jobs import QueryJobStore
+
+    metadata = _Store(tmp_path / "meta.sqlite")
+    metadata.initialize()
+    registry = JobRegistry(QueryJobStore(metadata), max_finished=2)
+    finished: list[str] = []
+    for index in range(5):
+        job = registry.start(
+            user_id="alice",
+            source="billing",
+            work=lambda hooks, index=index: JobOutcome(
+                result_handle=f"h_{index}", rows_total=index, sample=({"n": index},)
+            ),
+        )
+        assert registry.wait(job.query_id)
+        finished.append(job.query_id)
+    assert len(registry._entries) == 2  # bounded, not 5
+    # The newest outcomes are still served from memory...
+    newest = registry.outcome(finished[-1], owner="alice")
+    assert newest is not None and newest.result_handle == "h_4"
+    # ...the evicted ones fall back to the row's durable handle, like after a restart.
+    oldest = registry.outcome(finished[0], owner="alice")
+    assert oldest is None
+    progress = registry.status(finished[0], owner="alice")
+    assert progress is not None
+    assert progress.state.value == "done"
+    assert progress.result_handle == "h_0"
+    assert progress.rows_total == 0
