@@ -15,7 +15,7 @@ Three layers, each with the failure that matters:
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -225,6 +225,36 @@ def test_the_newest_capture_wins_and_the_older_one_is_kept(store: Store) -> None
     newest = sizes.latest("billing", "usage_events")
     assert newest is not None and newest.captured_at == later
     assert [capture for capture, _count in sizes.captures()] == [later, NOW]
+
+
+def test_a_capture_in_another_timezone_still_sorts_by_instant(store: Store) -> None:
+    """"The newest" is the latest *instant*, not the lexically largest ISO text.
+
+    ``12:00+02:00`` is 10:00 UTC -- an hour before an 11:00 UTC capture -- so a string comparison
+    of the stored ISO texts would crown the older capture and hide the newer rows.
+    """
+    plus_two = timezone(timedelta(hours=2))
+    pass_one = datetime(2026, 11, 28, 12, 0, tzinfo=plus_two)  # = 10:00 UTC
+    pass_two = datetime(2026, 11, 28, 11, 0, tzinfo=UTC)  # a real hour later
+
+    sizes = SizeStore(store)
+    sizes.record([_size()], captured_at=pass_one)
+    sizes.record(
+        [
+            TableSize(
+                source="billing",
+                table="usage_events",
+                captured_at=pass_two,
+                partitions=(PartitionSize(name="usage_events_p2025_02", rows=77_000),),
+            )
+        ],
+        captured_at=pass_two,
+    )
+
+    newest = sizes.latest("billing", "usage_events")
+    assert newest is not None and newest.captured_at == pass_two
+    assert [capture for capture, _count in sizes.captures()] == [pass_two, pass_one]
+    assert sizes.latest_capture() == pass_two
 
 
 def test_a_source_that_was_not_measured_last_night_still_answers(store: Store) -> None:

@@ -90,8 +90,17 @@ class SizeStore:
         One timestamp for the whole pass, so "the newest capture" is a set of rows that were measured
         together and a partial failure cannot leave two halves of a pass looking like different
         nights.
+
+        The instant is normalised to UTC before it is stored: reads order captures by the stored
+        text (``MAX(captured_at)``), and ISO texts in mixed offsets sort by offset spelling, not by
+        instant -- a ``+02:00`` capture would hide a later UTC one.
         """
         instant = captured_at if captured_at is not None else self._clock()
+        if instant.tzinfo is None or instant.utcoffset() is None:
+            raise SizeError(
+                f"captured_at must be timezone-aware (UTC internally), got naive {instant!r}"
+            )
+        instant = instant.astimezone(UTC)
         rows: list[tuple[object, ...]] = []
         for size in sizes:
             rows.append(
