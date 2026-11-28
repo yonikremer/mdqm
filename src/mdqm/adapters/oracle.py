@@ -1531,6 +1531,9 @@ def plan_summary(
 
     * at least one partition operation, every ``PSTART``/``PSTOP`` numeric -> ``PROVEN``
     * at least one partition operation with ``PSTART = KEY`` -> ``UNPROVEN``
+    * at least one partition operation with ``options = ALL`` -> ``UNPROVEN``: the plan reads
+      every partition, so nothing was pruned (numeric endpoints alone do not prove a narrower
+      scan; measured live on 23ai, which reports ``1`` and the ``1048575`` sentinel there)
     * no partition operation -> ``UNKNOWN`` (nothing to prove; or not a partitioned table)
 
     ``partitions_scanned`` stays ``None``: Oracle's ``PSTART``/``PSTOP`` are internal partition
@@ -1540,14 +1543,21 @@ def plan_summary(
     partition_rows = [row for row in rows if _is_partition_operation(row[2])]
     proof = PruningProof.UNKNOWN
     if partition_rows:
-        markers = [
-            (str(row[7]).strip().upper(), str(row[8]).strip().upper()) for row in partition_rows
-        ]
-        proof = (
-            PruningProof.PROVEN
-            if all(start.isdigit() and stop.isdigit() for start, stop in markers)
-            else PruningProof.UNPROVEN
-        )
+        # ``PARTITION RANGE ALL`` names every partition (measured live: numeric PSTART=1 and the
+        # PSTOP sentinel 1048575), so it prunes nothing and proves nothing narrower. The same
+        # numeric shape would otherwise read as a pruned range.
+        if any(str(row[3]).strip().upper() == "ALL" for row in partition_rows):
+            proof = PruningProof.UNPROVEN
+        else:
+            markers = [
+                (str(row[7]).strip().upper(), str(row[8]).strip().upper())
+                for row in partition_rows
+            ]
+            proof = (
+                PruningProof.PROVEN
+                if all(start.isdigit() and stop.isdigit() for start, stop in markers)
+                else PruningProof.UNPROVEN
+            )
     index_names = tuple(
         dict.fromkeys(
             str(row[4])

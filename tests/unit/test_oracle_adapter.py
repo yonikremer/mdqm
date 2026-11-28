@@ -298,6 +298,26 @@ def test_a_plan_without_partition_operations_proves_nothing() -> None:
     assert summary.indexes_used == ()
 
 
+#: A full scan of a partitioned table. Measured live on the compose Oracle 23ai against
+#: ``mdqm_billing.usage_events`` with a filter the optimizer cannot prune on
+#: (``client_no = 'X'``): the plan reads every partition and says so with
+#: ``PARTITION RANGE ALL``, numeric ``PSTART = 1`` and the ``PSTOP`` sentinel ``1048575``.
+PLAN_RANGE_ALL: list[tuple[Any, ...]] = [
+    (0, None, "SELECT STATEMENT", None, None, 1, 5, None, None),
+    (1, 0, "SORT", "AGGREGATE", None, 1, None, None, None),
+    (2, 1, "PARTITION RANGE", "ALL", None, 5001, 5, "1", "1048575"),
+    (3, 2, "TABLE ACCESS", "FULL", "USAGE_EVENTS", 5001, 5, "1", "1048575"),
+]
+
+
+def test_a_plan_that_reads_every_partition_is_not_proven_pruning() -> None:
+    """``PARTITION RANGE ALL`` prunes nothing: numeric endpoints alone are not a proof."""
+    summary = plan_summary(PLAN_RANGE_ALL, partitions_total=9)
+    assert summary.pruning_proof is PruningProof.UNPROVEN
+    assert summary.partitions_total == 9, "the catalog count is still the honest total"
+    assert summary.partitions_scanned is None, "Oracle's partition numbers are not a count"
+
+
 def test_an_empty_plan_is_still_a_summary() -> None:
     """``PLAN_TABLE`` empty (a probe that found nothing) must not crash the parse."""
     summary = plan_summary([], partitions_total=None)
