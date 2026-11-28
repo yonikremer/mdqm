@@ -385,6 +385,15 @@ class TestRendering:
         assert "Nothing is pending" in english
         assert "אין הצעות ממתינות" in render_html(build_digest(queue, clock=FakeClock()))
 
+    def test_the_hebrew_omitted_line_says_pending_once(self, queue: ReviewQueue) -> None:
+        """The omission line must not repeat the word "ממתינות" ("pending") twice."""
+        seed(queue, 14)
+        digest = build_digest(queue, clock=FakeClock())
+        assert digest.omitted == 4
+        for body in (render_text(digest), render_html(digest)):
+            assert "ממתינות ממתינות" not in body
+            assert "עוד 4 הצעות ממתינות לשבוע הבא." in body
+
 
 class TestDeliveryWithoutSmtp:
     """Acceptance: without an explicit configuration nothing is sent and the page is the digest."""

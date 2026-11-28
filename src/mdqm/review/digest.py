@@ -148,7 +148,7 @@ _NO_ITEMS: Final[dict[DigestLanguage, str]] = {
     DigestLanguage.ENGLISH: "Nothing is pending. No questions this week.",
 }
 _OMITTED: Final[dict[DigestLanguage, str]] = {
-    DigestLanguage.HEBREW: "עוד {count} הצעות ממתינות ממתינות לשבוע הבא.",
+    DigestLanguage.HEBREW: "עוד {count} הצעות ממתינות לשבוע הבא.",
     DigestLanguage.ENGLISH: "{count} more pending proposals are held for next week.",
 }
 
