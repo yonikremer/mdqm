@@ -840,3 +840,47 @@ def test_a_filter_keeps_every_code_the_map_declares(
     )
     sql = fragment_of(result).sql or ""
     assert expected_in_sql in sql, sql
+
+
+def test_a_zero_padded_numeric_code_stays_a_string_in_the_case() -> None:
+    """Code ``'01'`` is a zero-padded identifier, not the number 1 (``literal_of_code``'s rule).
+
+    The CASE used ``int(code)``, so codes ``'01'`` and ``'1'`` both rendered ``WHEN 1`` and every
+    row landed in the first branch's bucket -- a wrong answer that looks like success. The filter
+    side (``reverse_value``) already had the lossless-int rule; the CASE side must use it too.
+    """
+    layer = SemanticLayer.model_validate(
+        {
+            "sources": {"crm": {"adapter": "postgresql", "secret": "crm_ro"}},
+            "value_maps": {
+                "customer_status": {
+                    "canonical": ["active", "churned"],
+                    "sources": {"crm.customers.status": {"01": "active", "1": "churned"}},
+                }
+            },
+            "measures": {"n": {"sources": {"crm.customers.credit_limit": {"normalize": "{col}"}}}},
+            "tables": {"crm.customers": {"key": ["cust_id"]}},
+        }
+    )
+    result = compile_spec(
+        parse_spec(
+            {
+                "from": "customers",
+                "select": ["status", {"measure": "n", "agg": "count"}],
+                "group_by": ["status"],
+                "limit": 10,
+            }
+        ),
+        CompileContext(
+            layer=layer,
+            source="crm",
+            dialect="duckdb",
+            exec_ts=EXEC_TS,
+            columns={"crm.customers": ("cust_id", "status", "credit_limit")},
+        ),
+    )
+    sql = fragment_of(result).sql or ""
+    assert "WHEN '01' THEN 'active'" in sql, sql
+    # '1' is a lossless int, so it compares as the number the source stores; the two codes must
+    # stay two distinct branches, never both WHEN 1 (the old int(code) collision).
+    assert "WHEN 1 THEN 'churned'" in sql, sql

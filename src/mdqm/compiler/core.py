@@ -63,7 +63,7 @@ from mdqm.semantic.measures import (
     render_normalize,
 )
 from mdqm.semantic.models import Measure, SemanticLayer
-from mdqm.semantic.values import reverse_value
+from mdqm.semantic.values import literal_of_code, reverse_value
 from mdqm.spec.durations import Duration as SpecDuration
 from mdqm.spec.models import Agg, Filter, FilterOp, MeasureSelect, QuerySpec, SelectItem
 from mdqm.sql.exec_ts import SUPPORTED_DIALECTS, rewrite_sql
@@ -232,13 +232,15 @@ def _instant_literal(text: str, dialect: str) -> exp.Expression:
 def _code_literal(code: str) -> exp.Expression:
     """One source code as a literal, typed the way the source stores it (``1`` is a number).
 
-    Mirrors :func:`mdqm.semantic.values._literal`: a code that is canonically an integer is compared
-    as an integer, because ``status_code = '1'`` is a type error on a strict engine.
+    Uses the one shared rule (:func:`mdqm.semantic.values.literal_of_code`), the same one the
+    filter side applies: a code becomes an integer only when that round trip is lossless, so a
+    zero-padded ``'01'`` stays a string and can never collide with the code ``'1'`` -- they are
+    different spellings of different values, and both branches of a CASE must stay distinct.
     """
-    try:
-        return exp.Literal.number(int(code))
-    except ValueError:
-        return exp.Literal.string(code)
+    literal = literal_of_code(code)
+    if isinstance(literal, int):
+        return exp.Literal.number(literal)
+    return exp.Literal.string(literal)
 
 
 def _aliased(expression: exp.Expression, name: str) -> exp.Expression:

@@ -55,6 +55,7 @@ from mdqm.semantic.values import (
     ResolutionKind,
     ReverseResult,
     SourceLiteral,
+    literal_of_code,
     resolve_value,
     reverse_value,
 )
@@ -99,6 +100,7 @@ __all__ = [
     "check_normalize_template",
     "check_sql_template",
     "compute_version_hash",
+    "literal_of_code",
     "load",
     "normalizations_for",
     "normalize_label",

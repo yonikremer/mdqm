@@ -41,6 +41,7 @@ __all__ = [
     "ResolutionKind",
     "ReverseResult",
     "SourceLiteral",
+    "literal_of_code",
     "resolve_value",
     "reverse_value",
 ]
@@ -221,8 +222,15 @@ def resolve_value(
     )
 
 
-def _literal(code: str) -> str | int:
-    """``"1"`` -> ``1``, ``"A"`` -> ``"A"``: the type the source column's driver expects."""
+def literal_of_code(code: str) -> str | int:
+    """``"1"`` -> ``1``, ``"A"`` -> ``"A"``: the type the source column's driver expects.
+
+    The one implementation both the filter side (``reverse_value``) and the CASE side (the
+    compiler's canonical ``group_by``) must use, so a code is typed the same way everywhere:
+    an integer only when a round trip through ``int`` is lossless -- no leading zeros (``"01"``
+    is a zero-padded identifier, not the number 1), no ``+``, no underscore. Bounded to 18
+    digits so a long identifier never becomes a number silently.
+    """
     return int(code) if _INTEGER_CODE.fullmatch(code) else code
 
 
@@ -254,10 +262,14 @@ def reverse_value(
         return ReverseResult(label=label, field=field, error=resolution.error)
     canonical = resolution.canonical
     literals = tuple(
-        SourceLiteral(column=name, literal=_literal(code))
+        SourceLiteral(column=name, literal=literal_of_code(code))
         for name, codes in sorted(value_map.sources.items())
         if column is None or name == column
         for code, target in codes.items()
         if target == canonical
     )
-    return ReverseResult(label=label, field=field, canonical=canonical, literals=literals)
+    # ``literal_of_code`` is exported so the compiler's CASE builder cannot drift from this type
+    # rule (it did once: ``int('01')`` made two codes compare as the same number).
+    return ReverseResult(
+        label=label, field=field, canonical=canonical, literals=literals
+    )
