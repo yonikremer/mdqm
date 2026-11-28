@@ -55,7 +55,6 @@ from mdqm.cache.freshness import (
     Mutability,
     SystemClock,
     is_fresh,
-    ttl_for,
 )
 from mdqm.config.settings import Settings
 from mdqm.models import PartitionGranularity
@@ -485,10 +484,10 @@ class SegmentCache:
         now = self._clock.now()
         _require_aware(now, "clock.now()")
         tail = _is_tail(window, exec_ts, spec.granularity)
-        span = Range(window.lower, window.upper) if not tail else Range(window.lower, window.lower)
-        effective_ttl = ttl_for(
-            span.length, theta=self._theta, min_ttl=self._min_ttl, max_ttl=self._max_ttl
-        )
+        # The reported ttl is the one the freshness rule actually applies: the tail is judged
+        # against a zero-length span, so its bound is min_ttl; a sealed partition's rows can no
+        # longer change, so its bound is max_ttl. The ratio rule applies to neither.
+        effective_ttl = self._min_ttl if tail else self._max_ttl
         if fetched_at > now:
             return SegmentLookup(
                 window=window,
@@ -500,12 +499,10 @@ class SegmentCache:
                 reason="fetched_at is in the future: clock skew or corrupt metadata",
             )
         age = now - fetched_at
-        # The tail is judged against a zero-length span, so the ratio rule degenerates to min_ttl:
-        # a still-filling partition is never trusted for more than the floor.
         fresh = is_fresh(
             age,
-            span.lower,
-            span.upper,
+            window.lower,
+            window.lower if tail else window.upper,
             theta=self._theta,
             min_ttl=self._min_ttl,
             max_ttl=self._max_ttl,

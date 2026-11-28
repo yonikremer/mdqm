@@ -20,7 +20,11 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
-from mdqm.cache.freshness import Mutability
+from mdqm.cache.freshness import (
+    DEFAULT_MAX_TTL,
+    DEFAULT_MIN_TTL,
+    Mutability,
+)
 from mdqm.cache.segments import (
     EvictionReport,
     SegmentCache,
@@ -494,6 +498,47 @@ def test_a_day_granularity_table_aligns_to_days(cache: SegmentCache, clock: _Clo
     day = align_to_partitions(Range(_ts(2026, 1, 5), _ts(2026, 1, 6)), PartitionGranularity.DAY)
     parts = cache.fetch(spec, day, exec_ts=EXEC_TS, fetch_window=_window_fetcher(adapter))
     assert parts[0].rows == 1
+
+
+# --- the verdict reports the TTL actually applied -----------------------------------------
+
+
+def test_a_sealed_hit_reports_max_ttl_not_the_ratio_ttl(
+    cache: SegmentCache, clock: _Clock
+) -> None:
+    """A sealed segment is bounded by max_ttl, so that is what ``ttl`` must say.
+
+    Reporting the ratio TTL would make a HIT contradict its own verdict (``age > ttl`` while
+    ``status is HIT``) and a stale reason name a bound that was never in force (principle 10: a
+    refetch is explainable).
+    """
+    adapter = _adapter(_january_rows())
+    spec = _spec()
+    windows = align_to_partitions(_month(2026, 1))
+    cache.fetch(spec, windows, exec_ts=EXEC_TS, fetch_window=_window_fetcher(adapter))
+
+    clock.advance(timedelta(days=2))  # past any ratio TTL, far inside max_ttl
+    look = cache.lookup(spec, windows[0], exec_ts=EXEC_TS)
+
+    assert look.status is SegmentStatus.HIT
+    assert look.ttl == DEFAULT_MAX_TTL
+    assert look.age is not None and look.ttl is not None and look.age <= look.ttl
+
+
+def test_a_tail_segment_reports_the_floor_ttl_it_is_judged_against(
+    cache: SegmentCache, clock: _Clock
+) -> None:
+    adapter = _adapter(_february_rows())
+    spec = _tail_spec()
+    window = Range(_ts(2026, 2, 1), _ts(2026, 3, 1))
+    clock.moment = _ts(2026, 2, 15)
+    exec_ts = clock.moment
+    cache.fetch(spec, [window], exec_ts=exec_ts, fetch_window=_window_fetcher(adapter))
+
+    look = cache.lookup(spec, window, exec_ts=exec_ts)
+
+    assert look.status is SegmentStatus.HIT
+    assert look.ttl == DEFAULT_MIN_TTL
 
 
 # --- eviction ----------------------------------------------------------------------------
