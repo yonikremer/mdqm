@@ -278,7 +278,11 @@ class Governor:
                         cancelled=cancelled,
                     )
                 except GovernorCancelled:
-                    # The caller stopped it: the source is fine, so the breaker hears nothing.
+                    # The caller stopped it: the source is fine, so the breaker hears no failure --
+                    # but it did not hear a success either, and a granted half-open trial must be
+                    # returned rather than left in flight (a cancel that wedged the breaker would
+                    # make one caller's stop button kill a healthy source for everybody).
+                    self._breaker.drop_trial(source)
                     raise
                 except GovernorRefusal:
                     # A timeout is the source's failure: count it, so a chronically slow source opens.

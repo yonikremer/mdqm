@@ -21,6 +21,7 @@ from mdqm.governor import (
     BreakerState,
     CircuitBreaker,
     Governor,
+    GovernorCancelled,
     GovernorRefusal,
     Quota,
     QuotaPolicy,
@@ -179,3 +180,37 @@ def test_finished_job_outcomes_do_not_accumulate_for_ever(tmp_path) -> None:  # 
     assert progress.state.value == "done"
     assert progress.result_handle == "h_0"
     assert progress.rows_total == 0
+
+
+def test_a_cancelled_call_does_not_wedge_a_half_open_breaker() -> None:
+    """A trial that was cancelled got no verdict from the source, so the trial must be returned.
+
+    Same wedge as the two refusals above, one path further in: the trial is granted, the source is
+    actually read, and the caller cancels mid-stream. ``GovernorCancelled`` deliberately does not
+    count as a source failure (the source is fine), but it also never resolved ``trial_in_flight``,
+    so the next call to that healthy source was refused ``SOURCE_UNAVAILABLE`` for the life of the
+    process -- a cancel that killed a source for everybody.
+    """
+    clock = ScriptedClock()
+    breaker = CircuitBreaker(BreakerPolicy(failure_threshold=1, cooldown_s=10.0), clock=clock)
+    breaker.record_failure("fake")
+    assert breaker.report("fake").state is BreakerState.OPEN
+    clock.advance(11)  # the cooldown passed: the next call owns the trial
+
+    governor = _governor(
+        FakeAdapter(name="fake", tables={"t": pa.table({"n": [1, 2, 3]})}),
+        clock=clock,
+        breaker=breaker,
+    )
+    with pytest.raises(GovernorCancelled):
+        governor.execute(
+            source="fake",
+            user="alice",
+            fragment=_fragment(),
+            limits=_limits(),
+            cancelled=lambda: True,
+        )
+
+    # The source answered nothing either way, so the breaker must still be willing to try it.
+    outcome = governor.execute(source="fake", user="alice", fragment=_fragment(), limits=_limits())
+    assert outcome.report.rows == 3
