@@ -945,6 +945,13 @@ class ElasticAdapter:
         capped, trimmed = _trim_bytes(result, limits.max_bytes)
         total = _total_hits(payload)
         took = _int(payload.get("took"))
+        dropped = trimmed
+        if total > result.num_rows:
+            # The cluster answered fewer hits than matched (its ~10k result window) or the byte cap
+            # cut the answer short: every row below the cap the caller asked for is a drop this
+            # adapter made, and a truncated answer must not look complete (``track_total_hits``
+            # makes ``total`` the exact match count, so the shortfall is known).
+            dropped = max(0, min(limits.max_rows, total) - capped.num_rows)
         return _RowsStream(
             capped,
             schema=result.schema,
@@ -954,7 +961,7 @@ class ElasticAdapter:
             took_ms=took,
             total_hits=total,
             esql=False,
-            dropped_rows=trimmed,
+            dropped_rows=dropped,
             dropped_values=bad,
         )
 

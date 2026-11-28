@@ -10,7 +10,7 @@ running.
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Final
 
 import httpx
 import pyarrow as pa
@@ -19,6 +19,7 @@ import pytest
 from mdqm.adapters.elastic import (
     _UNABLE,
     ESQL_PATH,
+    MAX_HITS_PER_REQUEST,
     ElasticAdapter,
     ElasticError,
     SearchOnlyTransport,
@@ -27,6 +28,7 @@ from mdqm.adapters.elastic import (
     _esql_table,
     _flatten,
     _rows_to_table,
+    _RowsStream,
     _time_bounds,
     _trim_bytes,
     month_of,
@@ -324,6 +326,84 @@ def test_the_transport_pins_the_host() -> None:
 
 
 # --- fragment validation -----------------------------------------------------------------
+
+
+# --- the search path's caps -----------------------------------------------------------------
+
+
+def _single_index_handler(search_payload: dict[str, Any]) -> httpx.MockTransport:
+    """A one-index cluster whose ``_search`` always answers ``search_payload``."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/":
+            return httpx.Response(200, json={"version": {"number": "8.15.0"}})
+        if path == "/_alias":
+            return httpx.Response(200, json={})
+        if path == "/_cat/indices":
+            return httpx.Response(
+                200, json=[{"index": "usage", "docs.count": "20000", "status": "open"}]
+            )
+        if path == "/usage/_mapping":
+            return httpx.Response(
+                200, json={"usage": {"mappings": {"properties": {"units": {"type": "integer"}}}}}
+            )
+        if path == "/usage/_search":
+            # The aggregation probe reads the same route; a mapping-shaped key keeps it happy.
+            return httpx.Response(200, json={**search_payload, "aggregations": {}})
+        return httpx.Response(404, json={"error": {"reason": "no such route"}})
+
+    return httpx.MockTransport(handler)
+
+
+LIMITS_WIDE: Final[Limits] = Limits(
+    timeout_s=10, max_rows=50_000, max_bytes=1 << 30, max_partitions=8
+)
+
+
+def _provenance(stream: Any) -> _RowsStream:
+    """Narrow one ``execute`` result to the provenance the Elasticsearch stream reports."""
+    assert isinstance(stream, _RowsStream), "the Elasticsearch stream must report its provenance"
+    return stream
+
+
+def test_rows_lost_to_the_result_window_are_reported_not_silent() -> None:
+    """ES answers at most 10 000 hits even when the caller asked for more.
+
+    Measured on 8.15: with ``track_total_hits: true`` the response still carries only 10 000
+    ``hits`` while ``hits.total.value`` says 20 000 matched. Every one of those rows is a drop
+    this adapter made -- the caller asked for them and never got them -- so ``dropped_rows``
+    must say so instead of leaving a truncated answer looking complete.
+    """
+    hits = [{"_source": {"units": n}} for n in range(MAX_HITS_PER_REQUEST)]
+    payload = {"hits": {"total": {"value": 20_000, "relation": "eq"}, "hits": hits}}
+    adapter = _adapter(_single_index_handler(payload))
+    try:
+        stream = _provenance(adapter.execute(adapter.fragment("usage"), LIMITS_WIDE))
+        for _batch in stream:
+            pass  # read the stream the way the executor does
+        assert stream.total_hits == 20_000
+        assert stream.rows_returned == MAX_HITS_PER_REQUEST
+        assert stream.dropped_rows == 20_000 - MAX_HITS_PER_REQUEST
+    finally:
+        adapter.close()
+
+
+def test_a_caller_cap_below_the_result_window_reports_nothing_dropped() -> None:
+    """``max_rows`` is the caller's own choice: the total says what matched, none of it dropped."""
+    hits = [{"_source": {"units": n}} for n in range(10)]
+    payload = {"hits": {"total": {"value": 37, "relation": "eq"}, "hits": hits}}
+    adapter = _adapter(_single_index_handler(payload))
+    try:
+        tight = LIMITS_WIDE.model_copy(update={"max_rows": 10})
+        stream = _provenance(adapter.execute(adapter.fragment("usage"), tight))
+        for _batch in stream:
+            pass  # read the stream the way the executor does
+        assert stream.total_hits == 37
+        assert stream.rows_returned == 10
+        assert stream.dropped_rows == 0, "the cap is applied by the request size, not by trimming"
+    finally:
+        adapter.close()
 
 
 def test_an_sql_fragment_is_refused_with_the_expected_keys() -> None:
