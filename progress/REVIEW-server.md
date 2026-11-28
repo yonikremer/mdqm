@@ -76,3 +76,13 @@ none.
   eviction between `put` and `table()` could raise an uncaught `HandleNotFound`. Could not
   construct a natural repro (the window is microseconds and the default store keeps 64 handles),
   so per the method rules nothing was changed.
+
+## Added by the orchestrator after the agent's report
+
+The same wedge had a third door the agent left open: `Governor.execute` swallows
+`GovernorCancelled` without touching the breaker (a cancellation is not a source failure — true),
+but that also left a granted half-open trial **in flight**, so the next call to that healthy source
+was refused `SOURCE_UNAVAILABLE` for the life of the process. Reproduced in
+`test_a_cancelled_call_does_not_wedge_a_half_open_breaker` (red before the fix), fixed with
+`self._breaker.drop_trial(source)` in that branch: no verdict, so the trial is returned rather than
+counted. Commit `984945a`.
