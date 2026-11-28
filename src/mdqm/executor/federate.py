@@ -64,6 +64,7 @@ from mdqm.cache.freshness import (
 )
 from mdqm.compiler.resolve import find_join, join_tables
 from mdqm.config.settings import Settings
+from mdqm.errors import cancelled as cancelled_error
 from mdqm.errors import cost_too_high, from_exception
 from mdqm.executor.cache import FragmentCache, fragment_key
 from mdqm.executor.models import (
@@ -78,7 +79,7 @@ from mdqm.executor.models import (
     SanityViolation,
     StepReport,
 )
-from mdqm.governor.core import Governor
+from mdqm.governor.core import Governor, ProgressCallback
 from mdqm.governor.refusal import GovernorRefusal
 from mdqm.models import ErrorResponse
 from mdqm.semantic.measures import render_normalize
@@ -232,12 +233,24 @@ class FederatedExecutor:
 
     # --- the execution --------------------------------------------------------------------
 
-    def execute(self, plan: FederatedPlan, *, user: str) -> FederatedResult:
+    def execute(
+        self,
+        plan: FederatedPlan,
+        *,
+        user: str,
+        cancelled: Callable[[], bool] | None = None,
+        progress: ProgressCallback | None = None,
+    ) -> FederatedResult:
         """Fetch every fragment, join them locally, and report what the answer cost and lost.
 
         Args:
             plan: the fragments, their caps and joins, and the requested output.
             user: the user the governor's quota and result handles belong to.
+            cancelled: the caller's stop request, checked before each step and handed to the
+                governor so an in-flight fragment is interrupted too. Without it a background job's
+                ``cancel`` stopped nothing here: every source ran to completion and the finished
+                join was then reported as cancelled.
+            progress: the caller's progress sink (rows and bytes read), passed to every step.
 
         Returns:
             A :class:`FederatedResult`. When ``error`` is set there is no table: a partial join is
@@ -250,7 +263,24 @@ class FederatedExecutor:
         reports: list[StepReport] = []
         tables: dict[str, pa.Table] = {}
         for step in plan.steps:
-            materialised = self._materialise(step, plan.exec_ts, user)
+            if cancelled is not None and cancelled():
+                # Checked between steps as well as inside each one, so a stop requested while the
+                # previous fragment was still arriving does not pay for the next fragment.
+                return FederatedResult(
+                    quality=QualityReport(
+                        exec_ts=plan.exec_ts,
+                        complete=False,
+                        steps=tuple(reports),
+                        notes=(
+                            f'stopped before step "{step.name}" at the caller\'s request; '
+                            "no answer is produced rather than a partial join",
+                        ),
+                    ),
+                    error=cancelled_error(),
+                )
+            materialised = self._materialise(
+                step, plan.exec_ts, user, cancelled=cancelled, progress=progress
+            )
             reports.append(materialised.report)
             if materialised.error is not None or materialised.table is None:
                 quality = QualityReport(
@@ -329,7 +359,15 @@ class FederatedExecutor:
 
     # --- one fragment ---------------------------------------------------------------------
 
-    def _materialise(self, step: FragmentStep, exec_ts: datetime, user: str) -> _Materialised:
+    def _materialise(
+        self,
+        step: FragmentStep,
+        exec_ts: datetime,
+        user: str,
+        *,
+        cancelled: Callable[[], bool] | None = None,
+        progress: ProgressCallback | None = None,
+    ) -> _Materialised:
         """Serve one step from cache or from its source, and enforce its caps."""
         key: str | None = None
         if step.cache is not None:
@@ -392,6 +430,8 @@ class FederatedExecutor:
                 user=user,
                 fragment=step.fragment,
                 limits=probe,
+                progress=progress,
+                cancelled=cancelled,
             )
         except GovernorRefusal as refusal:
             return _Materialised(

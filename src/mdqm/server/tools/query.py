@@ -458,6 +458,7 @@ def _prepare_spec(services: QueryServices, user: str, spec: QuerySpec) -> _Prepa
                 spec=repaired,
                 exec_ts=exec_ts,
                 applied_fixes=reported,
+                hooks=hooks,
             ),
         )
     compiled = compile_spec(

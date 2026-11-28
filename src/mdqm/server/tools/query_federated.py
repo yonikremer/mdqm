@@ -68,6 +68,7 @@ from mdqm.executor.models import (
 from mdqm.models import ErrorResponse
 from mdqm.results.summary import ResultSummary, summarise
 from mdqm.semantic.models import JoinCardinality, Measure, SemanticLayer
+from mdqm.server.jobs import JobHooks
 from mdqm.server.tools.query import (
     PlanInfo,
     QueryAnswer,
@@ -433,8 +434,14 @@ def run_federated(
     spec: QuerySpec,
     exec_ts: datetime,
     applied_fixes: Sequence[str] = (),
+    hooks: JobHooks | None = None,
 ) -> QueryAnswer:
-    """Run one derived plan and answer with the rows plus the report that explains them."""
+    """Run one derived plan and answer with the rows plus the report that explains them.
+
+    ``hooks`` is set only for a background job: it carries the caller's stop request into every
+    fragment's execution, so ``cancel`` on a federated job interrupts it instead of waiting for all
+    sources to finish and then labelling the finished answer as cancelled.
+    """
     plan = federated.plan
     fixes = _merge(applied_fixes, federated.fixes)
     sources = tuple(dict.fromkeys(step.source for step in plan.steps))
@@ -469,7 +476,12 @@ def run_federated(
     try:
         # An executor method, not a SQL sink: every fragment was built by the compiler through the
         # sqlglot AST and re-guarded before the governor sends it (same ignore as governor/core.py).
-        result = executor.execute(plan, user=user)  # pi-lens-ignore: python-sql-injection
+        result = executor.execute(  # pi-lens-ignore: python-sql-injection
+            plan,
+            user=user,
+            cancelled=None if hooks is None else hooks.cancelled,
+            progress=None if hooks is None else hooks.progress,
+        )
     finally:
         if own is not None:
             own.close()

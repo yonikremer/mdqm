@@ -855,3 +855,48 @@ def test_a_step_without_a_cache_policy_always_fetches(
     executor.execute(uncached, user="c17")
     assert calls(sources) == {"crm": 2, "billing": 2, "erp": 2}
     assert executor.cache.size() == 0
+
+
+# --- cancellation: a stop must stop the fetching, not label the answer afterwards -------------
+
+
+def test_a_cancelled_federated_run_fetches_nothing(
+    executor: FederatedExecutor, layer: SemanticLayer
+) -> None:
+    """A stop requested before the first fragment costs no source call and says so.
+
+    Before this, ``cancel`` on a federated background job reached nothing: the executor had no
+    cancellation parameter, so every source ran to completion and the finished join was reported as
+    cancelled -- a stop button that did not stop, and the cost of the whole query paid anyway.
+    """
+    result = executor.execute(credit_plan(layer), user="c17", cancelled=lambda: True)
+
+    assert result.error is not None
+    assert result.error.code == ErrorCode.CANCELLED.value
+    assert result.table is None
+    assert result.quality.complete is False
+    assert result.quality.steps == ()
+    assert "at the caller's request" in (result.quality.notes[0])
+
+
+def test_a_cancel_between_steps_does_not_pay_for_the_next_fragment(
+    executor: FederatedExecutor, layer: SemanticLayer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check runs between steps too, so a stop during fragment one skips fragment two."""
+    plan = credit_plan(layer)
+    assert len(plan.steps) >= 2, "this test needs a plan with more than one fragment"
+    ran: list[str] = []
+    original = FederatedExecutor._materialise
+
+    def spy(self: FederatedExecutor, step: Any, *args: Any, **kwargs: Any) -> Any:
+        ran.append(step.name)
+        return original(self, step, *args, **kwargs)
+
+    monkeypatch.setattr(FederatedExecutor, "_materialise", spy)
+    result = executor.execute(plan, user="c17", cancelled=lambda: len(ran) >= 1)
+
+    assert ran == [plan.steps[0].name], "only the first fragment may be fetched"
+    assert result.error is not None
+    assert result.error.code == ErrorCode.CANCELLED.value
+    assert result.table is None
+    assert [step.name for step in result.quality.steps] == [plan.steps[0].name]
