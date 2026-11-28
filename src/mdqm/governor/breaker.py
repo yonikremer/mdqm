@@ -145,6 +145,18 @@ class CircuitBreaker:
                 state.state = BreakerState.OPEN
                 state.open_until = self._clock.monotonic() + self._policy.cooldown_s
 
+    def drop_trial(self, source: str) -> None:
+        """A granted trial never reached the source (the caller was refused first): give it back.
+
+        A refusal between :meth:`ensure_closed` and the first batch -- a slot-wait timeout, an
+        exhausted quota -- is not the source's failure and must not count as one, but the granted
+        trial still has to be resolved: otherwise ``trial_in_flight`` stays True and the half-open
+        breaker refuses every later call to a healthy source for the life of the process.
+        Idempotent, and a no-op when no trial is in flight.
+        """
+        with self._lock:
+            self._state(source).trial_in_flight = False
+
     def report(self, source: str) -> BreakerReport:
         """``source``'s breaker state, without changing it."""
         with self._lock:

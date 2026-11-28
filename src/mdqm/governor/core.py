@@ -259,32 +259,44 @@ class Governor:
         cancelled: Callable[[], bool] | None = None,
     ) -> tuple[_Drained, float]:
         """Hold the slots, spend the quota, drain under the deadline, and classify the outcome."""
-        with self._admission.hold(source=source, user=user) as lease:
-            if self._quota is not None:
-                self._quota.consume(user)
-            try:
-                drained = self._drain(
-                    adapter=adapter,
-                    source=source,
-                    fragment=fragment,
-                    limits=limits,
-                    progress=progress,
-                    cancelled=cancelled,
-                )
-            except GovernorCancelled:
-                # The caller stopped it: the source is fine, so the breaker hears nothing.
-                raise
-            except GovernorRefusal:
-                # A timeout is the source's failure: count it, so a chronically slow source opens.
-                self._breaker.record_failure(source)
-                raise
-            except Exception as exc:
-                self._breaker.record_failure(source)
-                raise GovernorRefusal(
-                    from_exception(exc, source=source, timeout_s=limits.timeout_s)
-                ) from exc
-            self._breaker.record_success(source)
-            return drained, lease.waited_s
+        reached_source = False
+        try:
+            with self._admission.hold(source=source, user=user) as lease:
+                if self._quota is not None:
+                    self._quota.consume(user)
+                # Past this line the source was (or is about to be) touched, so its own outcome
+                # below resolves the trial. A refusal before it is the caller's or the server's,
+                # not the source's: the trial is dropped, not failed (breaks no breaker).
+                reached_source = True
+                try:
+                    drained = self._drain(
+                        adapter=adapter,
+                        source=source,
+                        fragment=fragment,
+                        limits=limits,
+                        progress=progress,
+                        cancelled=cancelled,
+                    )
+                except GovernorCancelled:
+                    # The caller stopped it: the source is fine, so the breaker hears nothing.
+                    raise
+                except GovernorRefusal:
+                    # A timeout is the source's failure: count it, so a chronically slow source opens.
+                    self._breaker.record_failure(source)
+                    raise
+                except Exception as exc:
+                    self._breaker.record_failure(source)
+                    raise GovernorRefusal(
+                        from_exception(exc, source=source, timeout_s=limits.timeout_s)
+                    ) from exc
+                self._breaker.record_success(source)
+                return drained, lease.waited_s
+        finally:
+            if not reached_source:
+                # The slot wait or the quota refused before the source heard anything: a trial the
+                # breaker granted for this call is unresolved and must not wedge the half-open
+                # state. A closed breaker's trial flag is already False, so this is a no-op there.
+                self._breaker.drop_trial(source)
 
     def _drain(
         self,
