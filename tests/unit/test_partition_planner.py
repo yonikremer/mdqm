@@ -95,7 +95,7 @@ def _plan(
     default_window: str | None = None,
     max_partitions: int | None = None,
     table: str = "billing.usage_events",
-):  # type: ignore[no-untyped-def]
+) -> PartitionPlan:
     return plan_partitions(
         partitioning,
         tuple(_pred(sql) for sql in predicates),
@@ -906,3 +906,24 @@ def test_the_fat_partition_note_also_fires_on_an_injected_default_window() -> No
     assert PartitionNote.DEFAULT_WINDOW_APPLIED in plan.notes
     assert plan.fat_partitions == ("usage_events_p2025_12",)
     assert PartitionNote.FAT_PARTITION in plan.notes
+
+
+def test_a_contradictory_window_plans_no_partitions_instead_of_raising() -> None:
+    """Filters that disagree (event from December, event before November) match no row.
+
+    The plan must say so -- an empty estimate, no scope, no segments -- instead of raising
+    ``ValueError: Range upper ... is before lower ...`` out of the compiler: an agent-facing
+    contradiction is a spec answer (here: the SQL returns zero rows), never a crash.
+    """
+    plan = _plan(
+        _range_partitioning(),
+        "start_time >= '2026-12-01 00:00:00'",
+        "start_time < '2026-11-01 00:00:00'",
+    )
+
+    assert plan.ok
+    assert plan.estimate is not None
+    assert plan.estimate.partitions == 0
+    assert plan.scope is None
+    assert plan.segments == ()
+    assert plan.predicates == ()

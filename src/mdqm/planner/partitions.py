@@ -787,9 +787,15 @@ def _plan_key_range(
     )
     notes = (PartitionNote.KEY_FUNCTION_REWRITTEN,) if fixes else ()
     fat = _fat(partitioning, window, sizes)
+    # A window the constraints contradict (x >= Dec AND x < Nov) matches no row: the estimate
+    # counts zero touched partitions and no scope is built, because a Range refuses an inverted
+    # window as a programming bug -- a spec contradiction is an answer (zero rows), not one.
     scope = (
         Range(window.lower, window.upper)
-        if window.lower is not None and window.upper is not None and not window.upper_inclusive
+        if window.lower is not None
+        and window.upper is not None
+        and not window.upper_inclusive
+        and window.upper >= window.lower
         else None
     )
     return PartitionPlan(

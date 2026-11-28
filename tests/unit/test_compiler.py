@@ -755,3 +755,32 @@ def _catalog(adapter: FakeAdapter) -> Mapping[str, tuple[str, ...]]:
         for key in COLUMNS
         if key.rpartition(".")[2] in by_table
     }
+
+
+def test_contradictory_time_bounds_compile_to_a_query_that_returns_no_rows(
+    layer: SemanticLayer,
+) -> None:
+    """A spec whose time window and filter disagree matches nothing; it must compile, not crash.
+
+    ``plan_partitions`` built ``Range`` from the combined window and raised ``ValueError`` out of
+    ``compile_spec`` -- a stack trace for an input an agent can trivially send.
+    """
+    result = compile_spec(
+        parse_spec(
+            {
+                "from": "usage_events",
+                "select": ["event_id"],
+                "time": {"mode": "events_in_range", "from": "2026-12-01", "to": "2026-12-15"},
+                "filters": [{"column": "start_time", "op": "lt", "value": "2026-11-01"}],
+                "limit": 10,
+            }
+        ),
+        context(layer, source="billing", dialect="duckdb"),
+    )
+    fragment = fragment_of(result)  # a refusal would also be acceptable; a crash is not
+    assert result.partition_plan is not None
+    assert result.partition_plan.ok
+    assert result.partition_plan.scope is None
+    assert result.partition_plan.segments == ()
+    assert result.partition_plan.predicates == ()
+    assert "start_time >= CAST('2026-12-01 00:00:00' AS TIMESTAMP)" in (fragment.sql or "")
