@@ -94,6 +94,26 @@ DEFAULT_DENIED_FUNCTIONS: Final[frozenset[str]] = frozenset(
         "dblink_connect_u",
         "dblink_disconnect",
         "query_to_xml",
+        # Session state and out-of-band side effects inside a SELECT. ``set_config`` is above for
+        # the same reason: both change what the session does afterwards, and a notification is
+        # delivered to every listening session at the end of the query's transaction.
+        "setseed",
+        "pg_notify",
+        # The query store this adapter mines (adapters/postgresql_stats.py): one call destroys
+        # every statement the source has run, so the history disappears and the baseline lies.
+        # (``reset_query`` is caught by the prefix of the same name further down.)
+        # Replication state: advancing a physical slot or a replication origin skips data for
+        # ever (it survives a rollback, like a sequence advance), and the logical-slot "get"
+        # functions consume the slot -- changes read from it are gone for good. The "peek"
+        # spellings and status readers stay allowed: they change nothing.
+        "pg_replication_slot_advance",
+        "pg_logical_slot_get_changes",
+        "pg_logical_slot_get_binary_changes",
+        # Index maintenance writes (BRIN summarisation, the GIN pending list): they mutate the
+        # source's indexes and need no privilege a SELECT would refuse.
+        "brin_summarize_new_values",
+        "brin_desummarize_range",
+        "gin_clean_pending_list",
         # T-SQL: command shell, OLE automation, ad-hoc remote and dynamic SQL.
         "xp_cmdshell",
         "sp_executesql",
@@ -176,6 +196,16 @@ DEFAULT_DENIED_FUNCTION_PREFIXES: Final[tuple[str, ...]] = (
     # refusing a user-defined ``read_*`` function on an engine that has none is the conservative
     # side of that trade-off (it can never be a write the caller needed to run).
     "read_",
+    # Every ``pg_replication_origin_*`` function creates, advances or resets replication state that
+    # survives a rollback; the one progress reader is refused too, which is the conservative side.
+    "pg_replication_origin_",
+    # The other spellings of ``brin_summarize_new_values`` (a maintenance write that grows with
+    # releases): ``brin_summarize_range`` and whatever comes next.
+    "brin_summarize_",
+    "brin_desummarize_",
+    # ``pg_stat_statements_reset`` and its ``..._reset_query`` spelling: one call destroys the
+    # query-store history the mining adapter reads.
+    "pg_stat_statements_reset",
 )
 
 #: Table hints that only weaken isolation or skip locked rows. Anything else (UPDLOCK, XLOCK,

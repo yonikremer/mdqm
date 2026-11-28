@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import pytest
 from hypothesis import given, settings
@@ -731,6 +731,53 @@ def test_glue_never_smuggles_a_blocked_statement(glue: str, sql: str, dialect: s
 )
 def test_trailing_separators_keep_a_query_allowed(sql: str, extra: int, dialect: str) -> None:
     assert guard(f"{sql}{';' * extra}", dialect).ok
+
+
+#: Reads that a replication-curious statement could need and that stay allowed: the denylist
+#: refuses the state-*changing* members of the same families, not the family as a whole. (A
+#: ``pg_replication_origin_*`` *read* such as ``..._progress`` is refused too -- the prefix keeps
+#: the write-maintenance simple -- which is the conservative side of the trade-off.)
+_ALLOWED_REPLICATION_READS: Final = (
+    "SELECT pg_logical_slot_peek_changes('s', NULL, NULL)",
+    "SELECT pg_get_replication_slots()",
+)
+
+
+@pytest.mark.parametrize("sql", _ALLOWED_REPLICATION_READS)
+def test_replication_reads_stay_allowed(sql: str) -> None:
+    """The denylist is narrow: a peek or a status read is a read, not a state change."""
+    assert guard(sql, "postgres").ok
+
+
+#: Writes a SELECT can carry on PostgreSQL: each one changes state that survives a rollback --
+#: replication slots are advanced or consumed for good, the query store's history is wiped, a
+#: notification is delivered to other sessions at commit, index maintenance mutates indexes, and
+#: ``setseed`` is session state exactly like the denied ``set_config``. Measured against the
+#: installed sqlglot: every one of these parses to an ordinary read-looking tree, so the refusal
+#: has to come from the denylist.
+_PERMANENT_WRITES_IN_A_SELECT: Final = (
+    "SELECT pg_stat_statements_reset()",
+    "SELECT pg_stat_statements_reset_query(0, 0, 0)",
+    "SELECT pg_replication_origin_advance('o', 1)",
+    "SELECT pg_replication_origin_create('o')",
+    "SELECT pg_replication_slot_advance('s', pg_current_wal_lsn())",
+    "SELECT pg_logical_slot_get_changes('s', NULL, NULL)",
+    "SELECT pg_logical_slot_get_binary_changes('s', NULL, NULL)",
+    "SELECT pg_notify('mdqm', 'hi')",
+    "SELECT brin_summarize_new_values('idx')",
+    "SELECT brin_desummarize_range('idx', 1)",
+    "SELECT gin_clean_pending_list('idx')",
+    "SELECT setseed(0.5)",
+)
+
+
+@pytest.mark.parametrize("sql", _PERMANENT_WRITES_IN_A_SELECT)
+def test_a_permanent_write_inside_a_select_is_refused(sql: str) -> None:
+    """A state change that survives a rollback is a write, even where the root is a SELECT."""
+    result = guard(sql, "postgres")
+    assert not result.ok
+    assert result.error is not None
+    assert result.error.code == WRITE_BLOCKED
 
 
 @settings(max_examples=100, deadline=None)
