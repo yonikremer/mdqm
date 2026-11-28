@@ -784,3 +784,59 @@ def test_contradictory_time_bounds_compile_to_a_query_that_returns_no_rows(
     assert result.partition_plan.segments == ()
     assert result.partition_plan.predicates == ()
     assert "start_time >= CAST('2026-12-01 00:00:00' AS TIMESTAMP)" in (fragment.sql or "")
+
+
+# --- regression: a filter keeps every spelling the value map declares ----------------------
+
+TWO_CODE_LAYER = SemanticLayer.model_validate(
+    {
+        "sources": {"crm": {"adapter": "postgresql", "secret": "crm_ro"}},
+        "value_maps": {
+            "customer_status": {
+                "canonical": ["active", "churned"],
+                "sources": {"crm.customers.status": {"A": "active", "a": "active", "C": "churned"}},
+            }
+        },
+        "measures": {"n": {"sources": {"crm.customers.credit_limit": {"normalize": "{col}"}}}},
+        "tables": {"crm.customers": {"key": ["cust_id"]}},
+    }
+)
+"""A map where one source column spells one canonical value two ways (``A`` and ``a``)."""
+
+
+@pytest.mark.parametrize(
+    ("op", "value", "expected_in_sql"),
+    [
+        pytest.param("eq", "active", "status IN ('A', 'a')", id="eq"),
+        pytest.param("ne", "active", "NOT status IN ('A', 'a')", id="ne-keeps-both-spellings"),
+        pytest.param("in", ["a", "C"], "status IN ('A', 'a', 'C')", id="in-merges"),
+    ],
+)
+def test_a_filter_keeps_every_code_the_map_declares(
+    op: str, value: Any, expected_in_sql: str
+) -> None:
+    """A canonical value two codes spell must filter on both codes, never the first alone.
+
+    ``reverse_value`` already returns every spelling; the compiler took ``literals[0]`` and
+    silently dropped the rows stored under the second spelling -- a count that looks right and
+    is short by every row the second spelling holds.
+    """
+    result = compile_spec(
+        parse_spec(
+            {
+                "from": "customers",
+                "select": [{"measure": "n", "agg": "count"}],
+                "filters": [{"column": "status", "op": op, "value": value}],
+                "limit": 10,
+            }
+        ),
+        CompileContext(
+            layer=TWO_CODE_LAYER,
+            source="crm",
+            dialect="duckdb",
+            exec_ts=EXEC_TS,
+            columns={"crm.customers": ("cust_id", "status", "credit_limit")},
+        ),
+    )
+    sql = fragment_of(result).sql or ""
+    assert expected_in_sql in sql, sql

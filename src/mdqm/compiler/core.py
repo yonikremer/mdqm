@@ -657,27 +657,42 @@ class _Compilation:
             return exp.GT(this=found, expression=exp.Literal.number(0))
         if condition.op in (FilterOp.IN, FilterOp.RANGE):
             items = tuple(condition.value)
-            literals = tuple(
-                self._filter_literal(reference, item, path, ordering=condition.op is FilterOp.RANGE)
-                for item in items
-            )
+            literals: list[exp.Expression] = []
+            for item in items:
+                for literal in self._filter_literals(
+                    reference, item, path, ordering=condition.op is FilterOp.RANGE
+                ):
+                    text = literal.sql(dialect=self.context.dialect)
+                    if text not in {seen.sql(dialect=self.context.dialect) for seen in literals}:
+                        literals.append(literal)
             if condition.op is FilterOp.IN:
-                return exp.In(this=column, expressions=list(literals))
+                return exp.In(this=column, expressions=literals)
             return exp.Between(this=column, low=literals[0], high=literals[1])
-        literal = self._filter_literal(
-            reference, condition.value, path, ordering=condition.op in _ORDERING
+        literals = list(
+            self._filter_literals(
+                reference, condition.value, path, ordering=condition.op in _ORDERING
+            )
         )
-        return _COMPARISONS[condition.op](column, literal)
+        if len(literals) == 1:
+            return _COMPARISONS[condition.op](column, literals[0])
+        # One canonical value the source spells several ways: the comparison must keep every
+        # spelling, so ``eq`` becomes IN and ``ne`` becomes NOT IN over all of them.
+        inside = exp.In(this=column, expressions=literals)
+        return exp.Not(this=inside) if condition.op is FilterOp.NE else inside
 
-    def _filter_literal(
+    def _filter_literals(
         self,
         reference: ColumnRef,
         value: object,
         path: str,
         *,
         ordering: bool,
-    ) -> exp.Expression:
-        """One comparison value: through the value map, as an instant, or as a JSON scalar."""
+    ) -> tuple[exp.Expression, ...]:
+        """The comparison values: through the value map (every spelling), instant, or scalar.
+
+        A value map may spell one canonical value with several source codes; dropping any of them
+        would silently lose the rows stored under it, so the tuple carries all of them.
+        """
         if reference.value_map is not None:
             if not isinstance(value, (str, int)) or isinstance(value, bool):
                 self._fail(
@@ -702,20 +717,25 @@ class _Compilation:
                         valid=sorted(reference.value_map.sources[reference.map_key].values()),
                     )
                 )
-            literal = result.literals[0].literal
+            spelled = tuple(item.literal for item in result.literals)
+            shown = (
+                repr(spelled[0])
+                if len(spelled) == 1
+                else f"IN ({', '.join(repr(item) for item in spelled)})"
+            )
             self.fixes.append(
-                f'resolved "{path}.value" to {reference.map_key} = {literal!r} '
+                f'resolved "{path}.value" to {reference.map_key} = {shown} '
                 "through the value map"
             )
-            return _value_literal(literal)
+            return tuple(_value_literal(literal) for literal in spelled)
         if isinstance(value, str) and (
             ordering or reference.column in reference.table.semantics.time_columns
         ):
-            return _instant_literal(value, self.context.dialect)
+            return (_instant_literal(value, self.context.dialect),)
         if isinstance(value, (str, int, float, bool)):
-            return _value_literal(value)
+            return (_value_literal(value),)
         self._fail(invalid_spec(field=f"{path}.value", reason="the value is not a JSON scalar"))
-        return None
+        return ()
 
     # -- statement -----------------------------------------------------------------------
 
