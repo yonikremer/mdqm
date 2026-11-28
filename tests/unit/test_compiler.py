@@ -884,3 +884,35 @@ def test_a_zero_padded_numeric_code_stays_a_string_in_the_case() -> None:
     # '1' is a lossless int, so it compares as the number the source stores; the two codes must
     # stay two distinct branches, never both WHEN 1 (the old int(code) collision).
     assert "WHEN 1 THEN 'churned'" in sql, sql
+
+
+def test_an_ordering_filter_on_a_categorical_column_is_refused_not_translated() -> None:
+    """``>`` or ``between`` over a value map has no meaning; the refusal happens before literals.
+
+    This pins the guard that keeps the multi-spelling path narrow: ``_filter_literals`` may return
+    several literals for one canonical value, which ``eq``/``in`` use and an ordering operator
+    cannot. If this guard ever goes away, ``> value`` would silently compile to ``IN (spellings)``
+    -- an answer to a question nobody asked -- so the refusal is pinned by name.
+    """
+    for op, value in (("gt", 1), ("range", [1, 2])):
+        result = compile_spec(
+            parse_spec(
+                {
+                    "from": "customers",
+                    "select": [{"measure": "n", "agg": "count"}],
+                    "filters": [{"column": "status", "op": op, "value": value}],
+                    "limit": 10,
+                }
+            ),
+            CompileContext(
+                layer=TWO_CODE_LAYER,
+                source="crm",
+                dialect="duckdb",
+                exec_ts=EXEC_TS,
+                columns={"crm.customers": ("cust_id", "status", "credit_limit")},
+            ),
+        )
+
+        assert result.error is not None, f"op {op!r} over a value map must be refused"
+        assert result.error.code == ErrorCode.INVALID_SPEC.value
+        assert "categorical" in result.error.problem

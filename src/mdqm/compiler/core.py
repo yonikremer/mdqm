@@ -677,10 +677,24 @@ class _Compilation:
         )
         if len(literals) == 1:
             return _COMPARISONS[condition.op](column, literals[0])
-        # One canonical value the source spells several ways: the comparison must keep every
+        # One canonical value the source spells several ways: an equality comparison keeps every
         # spelling, so ``eq`` becomes IN and ``ne`` becomes NOT IN over all of them.
-        inside = exp.In(this=column, expressions=literals)
-        return exp.Not(this=inside) if condition.op is FilterOp.NE else inside
+        if condition.op is FilterOp.EQ:
+            return exp.In(this=column, expressions=literals)
+        if condition.op is FilterOp.NE:
+            return exp.Not(this=exp.In(this=column, expressions=literals))
+        # Unreachable today: ``_filter`` refuses an ordering op on a mapped column above. Kept
+        # explicit so a future relaxation cannot make ``> value`` quietly mean IN (spellings).
+        self._fail(
+            invalid_spec(
+                field=path,
+                reason=(
+                    f'op "{condition.op.value}" cannot compare {len(literals)} source codes of '
+                    "one value; only eq/ne/in can"
+                ),
+            )
+        )
+        return exp.Literal.number(0)  # pragma: no cover - _fail raises
 
     def _filter_literals(
         self,
