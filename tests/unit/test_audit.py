@@ -526,6 +526,28 @@ def test_purge_is_idempotent(audit: AuditLog, clock: FakeClock) -> None:
     assert second.checkpoint_id == first.checkpoint_id
 
 
+def test_a_second_purge_reports_only_the_rows_it_removed(
+    audit: AuditLog, clock: FakeClock
+) -> None:
+    """``purged_rows`` is how many rows *this* purge removed, not the last purged id.
+
+    A second purge continues from the checkpoint's id, so ``purge_upto`` (an absolute id) is not
+    a count: a report that says "removed 6 rows" when it removed 3 misinforms the operator who
+    reconciles retention (principle 10).
+    """
+    fill(audit, 3, clock)
+    clock.advance(days=DEFAULT_RETENTION_DAYS + 1)
+    audit.purge()  # removes ids 1..3
+    fill(audit, 3, clock)  # fresh rows, ids 4..6, all aged out again
+    clock.advance(days=DEFAULT_RETENTION_DAYS + 1)
+
+    report = audit.purge()
+
+    assert report.purged
+    assert report.purged_rows == 3
+    assert report.kept_rows == 0
+
+
 def test_purge_of_a_clean_recent_log_removes_nothing(audit: AuditLog, clock: FakeClock) -> None:
     fill(audit, 3, clock)
     report = audit.purge()

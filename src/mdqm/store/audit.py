@@ -514,6 +514,7 @@ class AuditLog:
             days=self.retention_days
         )
         with self._store.writing() as conn:
+            previous = self._checkpoint(conn)
             stale = conn.execute("SELECT id, ts, hash FROM audit_log ORDER BY id").fetchall()
             purge_upto: int | None = None
             checkpoint_hash = GENESIS_HASH
@@ -524,6 +525,9 @@ class AuditLog:
                 checkpoint_hash = str(row["hash"])
             if purge_upto is None:
                 return self._no_op(conn)
+            # The number removed is this purge's id span, not the id itself: a second purge
+            # continues from the checkpoint, so ids 4..6 removed is 3 rows, not 6.
+            removed = purge_upto - (previous[0] if previous is not None else 0)
             trigger = self._drop_delete_trigger(conn)
             try:
                 conn.execute(
@@ -546,18 +550,18 @@ class AuditLog:
                     purge_upto,
                     checkpoint_hash,
                     self._clock().astimezone(UTC).isoformat(),
-                    purge_upto,
+                    removed,
                 ),
             )
             kept = self._count(conn)
         logger.info(
             "audit purge removed %d row(s) past %d-day retention",
-            purge_upto,
+            removed,
             self.retention_days,
-            extra={"purged_rows": purge_upto, "kept_rows": kept},
+            extra={"purged_rows": removed, "kept_rows": kept},
         )
         return PurgeReport(
-            purged_rows=purge_upto,
+            purged_rows=removed,
             kept_rows=kept,
             checkpoint_id=purge_upto,
             checkpoint_hash=checkpoint_hash,
